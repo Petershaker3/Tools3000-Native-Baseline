@@ -103,7 +103,7 @@ jobs:
           $vcpkgManifest = Join-Path $root 'vcpkg.json'
           if (Test-Path $vcpkgConfig) {
             $cfg = Get-Content $vcpkgConfig -Raw | ConvertFrom-Json
-            Add-Item 'vcpkg baseline' ([string]$cfg.default-registry.baseline)
+            Add-Item 'vcpkg baseline' ([string]$cfg.'default-registry'.baseline)
           } else { Add-Item 'vcpkg baseline' 'CONFIG FILE NOT FOUND' }
           if (Test-Path $vcpkgManifest) {
             $manifest = Get-Content $vcpkgManifest -Raw | ConvertFrom-Json
