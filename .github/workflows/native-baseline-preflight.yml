@@ -1,0 +1,157 @@
+name: Native Baseline Preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-baseline-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Inspect Windows runner only (no build or installation)
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout preflight repository
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned Tools3000 source (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: yuan278501381/Tools3000
+          ref: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5
+          path: upstream
+          persist-credentials: false
+
+      - name: Inspect runner and source requirements
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'upstream'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'preflight-output'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $lines = [System.Collections.Generic.List[string]]::new()
+          $lines.Add('# Tools3000 Native Baseline — Runner Preflight')
+          $lines.Add('')
+          $lines.Add('- Purpose: inspect runner capabilities and dependency availability only.')
+          $lines.Add('- Build, CMake configure, CTest, dependency installation, and application execution: NOT RUN.')
+          $lines.Add('- Pinned upstream commit: `1a47eed88d8ff0e3a3dc1cc149317f317a8757a5`')
+          $lines.Add("- Runner image: $env:ImageOS / $env:ImageVersion")
+          $lines.Add("- Timestamp (UTC): $([DateTime]::UtcNow.ToString('o'))")
+          $lines.Add('')
+
+          function Add-Section([string]$title) {
+            $lines.Add("## $title")
+            $lines.Add('')
+          }
+          function Add-Item([string]$name, [string]$value) {
+            $safe = $value -replace '\|','\\|'
+            $lines.Add("- **$name**: $safe")
+          }
+          function Get-CommandInfo([string]$name) {
+            $c = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $c) { return 'NOT FOUND on PATH' }
+            try {
+              $v = (& $name --version 2>&1 | Select-Object -First 1)
+              return "$($c.Source) — $v"
+            } catch { return "$($c.Source) — version query failed: $($_.Exception.Message)" }
+          }
+
+          Add-Section 'Repository identity'
+          $head = (git -C $root rev-parse HEAD 2>&1 | Out-String).Trim()
+          $status = (git -C $root status --porcelain 2>&1 | Out-String).Trim()
+          Add-Item 'Observed HEAD' $head
+          Add-Item 'Expected HEAD match' ([string]($head -eq '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5'))
+          Add-Item 'Working tree clean' ([string]([string]::IsNullOrWhiteSpace($status)))
+          Add-Item 'VERSION file' ((Get-Content (Join-Path $root 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1) -join '')
+          $lines.Add('')
+
+          Add-Section 'Disk'
+          $drive = Get-PSDrive -Name ([System.IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE).TrimEnd(':\')) -ErrorAction SilentlyContinue
+          if ($null -eq $drive) { $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $env:GITHUB_WORKSPACE.StartsWith($_.Root,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1 }
+          if ($null -ne $drive) {
+            Add-Item 'Workspace drive free GiB' ([math]::Round($drive.Free / 1GB, 2).ToString())
+          } else { Add-Item 'Workspace drive free GiB' 'UNAVAILABLE' }
+          $lines.Add('')
+
+          Add-Section 'Toolchain discovery'
+          Add-Item 'Visual Studio Installer / vswhere' (if (Test-Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe") { 'FOUND' } else { 'NOT FOUND' })
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1 | Out-String).Trim()
+            Add-Item 'VS instance with MSVC x64 component' $(if ($vs) { $vs } else { 'NOT FOUND' })
+            if ($vs) {
+              $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+              Add-Item 'vcvars64.bat' $(if (Test-Path $vcvars) { 'FOUND' } else { 'NOT FOUND' })
+            }
+          }
+          Add-Item 'cl.exe' (Get-CommandInfo 'cl')
+          Add-Item 'MSBuild.exe' (Get-CommandInfo 'MSBuild')
+          Add-Item 'CMake' (Get-CommandInfo 'cmake')
+          Add-Item 'Rust compiler' (Get-CommandInfo 'rustc')
+          Add-Item 'Cargo' (Get-CommandInfo 'cargo')
+          Add-Item 'Node.js' (Get-CommandInfo 'node')
+          Add-Item 'vcpkg command' (Get-CommandInfo 'vcpkg')
+          $lines.Add('')
+
+          Add-Section 'Pinned dependency configuration'
+          $vcpkgConfig = Join-Path $root 'vcpkg-configuration.json'
+          $vcpkgManifest = Join-Path $root 'vcpkg.json'
+          if (Test-Path $vcpkgConfig) {
+            $cfg = Get-Content $vcpkgConfig -Raw | ConvertFrom-Json
+            Add-Item 'vcpkg baseline' ([string]$cfg.default-registry.baseline)
+          } else { Add-Item 'vcpkg baseline' 'CONFIG FILE NOT FOUND' }
+          if (Test-Path $vcpkgManifest) {
+            $manifest = Get-Content $vcpkgManifest -Raw | ConvertFrom-Json
+            Add-Item 'Manifest name' ([string]$manifest.name)
+            Add-Item 'Manifest dependency names' (($manifest.dependencies | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.name } }) -join ', ')
+          } else { Add-Item 'vcpkg manifest' 'NOT FOUND' }
+          $installed = Join-Path $root 'vcpkg_installed'
+          Add-Item 'Existing vcpkg_installed directory in checkout' ([string](Test-Path $installed))
+          $lines.Add('')
+
+          Add-Section 'WebView2 SDK and native dependency hints'
+          $webviewCandidates = @(
+            "${env:ProgramFiles(x86)}\Microsoft\WebView2\SDK\1.0.4022.49",
+            "${env:ProgramFiles}\Microsoft\WebView2\SDK\1.0.4022.49",
+            (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2\1.0.4022.49')
+          )
+          $webviewFound = $webviewCandidates | Where-Object { Test-Path $_ }
+          Add-Item 'WebView2 SDK 1.0.4022.49 candidate paths' $(if ($webviewFound) { $webviewFound -join '; ' } else { 'NOT FOUND in checked locations' })
+          $cmake = Join-Path $root 'CMakeLists.txt'
+          if (Test-Path $cmake) {
+            $hits = Select-String -Path $cmake -Pattern 'FFmpeg|WebP|OpenCV|WebView2|find_package' -AllMatches
+            Add-Item 'CMake dependency declarations' (($hits | ForEach-Object { $_.Line.Trim() } | Select-Object -Unique | Select-Object -First 20) -join ' ; ')
+          }
+          $lines.Add('')
+
+          Add-Section 'Execution boundary'
+          Add-Item 'Dependency installation' 'NOT RUN — prohibited in this preflight'
+          Add-Item 'vcpkg install / restore' 'NOT RUN'
+          Add-Item 'CMake configure / generate' 'NOT RUN'
+          Add-Item 'Native compilation / build' 'NOT RUN'
+          Add-Item 'CTest / test executables' 'NOT RUN'
+          Add-Item 'Tools3000 application execution' 'NOT RUN'
+          Add-Item 'Upstream source modifications' 'NONE — checkout only'
+          $lines.Add('')
+          $lines.Add('## Interpretation')
+          $lines.Add('This report records what is present on this hosted runner and what can be discovered without installing or building anything. Missing items are reported as missing; no conclusion about build feasibility should be inferred until a separately authorized targeted baseline is run.')
+          $report = $lines -join "`n"
+          Set-Content -Path (Join-Path $out 'preflight-report.md') -Value $report -Encoding utf8
+          git -C $root status --porcelain | Set-Content -Path (Join-Path $out 'upstream-git-status.txt') -Encoding utf8
+          git -C $root rev-parse HEAD | Set-Content -Path (Join-Path $out 'upstream-head.txt') -Encoding utf8
+          Write-Host $report
+
+      - name: Upload preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools3000-native-runner-preflight
+          path: |
+            preflight-output/
+          if-no-files-found: warn
+          retention-days: 14
