@@ -1,0 +1,192 @@
+name: Native Targeted UI Test
+
+on:
+  push:
+    paths:
+      - .github/workflows/native-targeted-ui-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-targeted-ui-test
+  cancel-in-progress: false
+
+jobs:
+  windows-ui:
+    name: Build and test Tools3000 UI unit suite (pinned source)
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Checkout baseline harness
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned Tools3000 source (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: yuan278501381/Tools3000
+          ref: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5
+          path: upstream
+          persist-credentials: false
+
+      - name: Validate Windows toolchain and locate vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found' }
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1 | Out-String).Trim()
+          if (-not $vs) { throw 'Visual Studio with MSVC x64 component not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
+
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkgRoot -or -not (Test-Path -LiteralPath (Join-Path $vcpkgRoot 'scripts\buildsystems\vcpkg.cmake'))) {
+            $vcpkgCmd = Get-Command vcpkg -ErrorAction Stop
+            $vcpkgRoot = Split-Path -Parent $vcpkgCmd.Source
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $vcpkgRoot 'vcpkg.exe'))) { throw "vcpkg.exe not found under $vcpkgRoot" }
+          if (-not (Test-Path -LiteralPath (Join-Path $vcpkgRoot 'scripts\buildsystems\vcpkg.cmake'))) { throw "vcpkg CMake toolchain not found under $vcpkgRoot" }
+
+          $installedRoot = Join-Path $env:RUNNER_TEMP 'tools3000-vcpkg-installed'
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'tools3000-native-build'
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence') | Out-Null
+          "TOOLS3000_VCVARS64=$vcvars" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_INSTALLED_DIR=$installedRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TOOLS3000_BUILD_DIR=$buildRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          & rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustup target setup failed: $LASTEXITCODE" }
+          $head = (git -C upstream rev-parse HEAD).Trim()
+          if ($head -ne '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5') { throw "Unexpected upstream HEAD: $head" }
+          @(
+            "Pinned upstream HEAD: $head"
+            "Visual Studio: $vs"
+            "MSVC environment script: $vcvars"
+            "vcpkg root: $vcpkgRoot"
+            "CMake: $(& cmake --version | Select-Object -First 1)"
+            "Rust: $(& rustc --version)"
+            "Cargo: $(& cargo --version)"
+          ) | Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\toolchain.txt') -Encoding utf8
+
+      - name: Restore pinned vcpkg manifest dependencies
+        shell: pwsh
+        timeout-minutes: 210
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmdLine = 'call "' + $env:TOOLS3000_VCVARS64 + '" >nul && set'
+          $envLines = & cmd.exe /d /s /c $cmdLine
+          if ($LASTEXITCODE -ne 0) { throw "MSVC environment initialization failed: $LASTEXITCODE" }
+          foreach ($line in $envLines) {
+            $separator = $line.IndexOf('=')
+            if ($separator -gt 0) {
+              [Environment]::SetEnvironmentVariable($line.Substring(0, $separator), $line.Substring($separator + 1), 'Process')
+            }
+          }
+          $env:VCPKG_DISABLE_METRICS = '1'
+          $manifestRoot = Join-Path $env:GITHUB_WORKSPACE 'upstream'
+          & (Join-Path $env:VCPKG_ROOT 'vcpkg.exe') install --triplet x64-windows "--x-manifest-root=$manifestRoot" "--x-install-root=$env:VCPKG_INSTALLED_DIR" 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'evidence\vcpkg-install.log')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore hash-verified pinned WebView2 SDK
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:GITHUB_WORKSPACE 'upstream\scripts\restore-webview2.ps1') -ProjectRoot (Join-Path $env:GITHUB_WORKSPACE 'upstream') 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'evidence\webview2-restore.log')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure targeted native test build
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmdLine = 'call "' + $env:TOOLS3000_VCVARS64 + '" >nul && set'
+          $envLines = & cmd.exe /d /s /c $cmdLine
+          if ($LASTEXITCODE -ne 0) { throw "MSVC environment initialization failed: $LASTEXITCODE" }
+          foreach ($line in $envLines) {
+            $separator = $line.IndexOf('=')
+            if ($separator -gt 0) {
+              [Environment]::SetEnvironmentVariable($line.Substring(0, $separator), $line.Substring($separator + 1), 'Process')
+            }
+          }
+          $source = Join-Path $env:GITHUB_WORKSPACE 'upstream'
+          & cmake -S $source -B $env:TOOLS3000_BUILD_DIR -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" '-DVCPKG_TARGET_TRIPLET=x64-windows' "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" '-DVCPKG_MANIFEST_MODE=OFF' '-DBUILD_TESTING=ON' '-DTOOLS3000_ENABLE_PCH=OFF' 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'evidence\cmake-configure.log')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build only Tools3000Tests_Ui
+        shell: pwsh
+        timeout-minutes: 60
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmdLine = 'call "' + $env:TOOLS3000_VCVARS64 + '" >nul && set'
+          $envLines = & cmd.exe /d /s /c $cmdLine
+          if ($LASTEXITCODE -ne 0) { throw "MSVC environment initialization failed: $LASTEXITCODE" }
+          foreach ($line in $envLines) {
+            $separator = $line.IndexOf('=')
+            if ($separator -gt 0) {
+              [Environment]::SetEnvironmentVariable($line.Substring(0, $separator), $line.Substring($separator + 1), 'Process')
+            }
+          }
+          & cmake --build $env:TOOLS3000_BUILD_DIR --config Release --target Tools3000Tests_Ui --parallel 2 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'evidence\cmake-build.log')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run isolated UI unit suite (includes Text Expander tests)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testData = Join-Path $env:RUNNER_TEMP "tools3000-test-data-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Force -Path $testData | Out-Null
+          $env:PATH = "$env:VCPKG_INSTALLED_DIR\x64-windows\bin;$env:PATH"
+          $env:TOOLS3000_DATA_ROOT = $testData
+          $env:TOOLS3000_TEST_MODE = '1'
+          $env:TOOLS3000_TEST_STALL_DUMP_SEC = '120'
+          try {
+            & ctest --test-dir $env:TOOLS3000_BUILD_DIR -C Release -R '^Tools3000.Unit.ui$' --output-on-failure --timeout 300 2>&1 |
+              Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'evidence\ctest-ui.log')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path -LiteralPath $testData) {
+              Remove-Item -LiteralPath $testData -Recurse -Force
+            }
+          }
+
+      - name: Verify pinned upstream source remains unchanged
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:GITHUB_WORKSPACE 'upstream'
+          if (Test-Path -LiteralPath $root) {
+            $head = (git -C $root rev-parse HEAD 2>&1 | Out-String).Trim()
+            $trackedDiff = git -C $root diff --exit-code 2>&1
+            $trackedExit = $LASTEXITCODE
+            $stagedDiff = git -C $root diff --cached --exit-code 2>&1
+            $stagedExit = $LASTEXITCODE
+            @(
+              "Expected HEAD: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5"
+              "Observed HEAD: $head"
+              "Tracked working-tree diff exit: $trackedExit"
+              "Staged diff exit: $stagedExit"
+              "Generated dependency/build outputs are isolated under runner temp or ignored SDK folders."
+            ) | Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\source-integrity.txt') -Encoding utf8
+            if ($head -ne '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5' -or $trackedExit -ne 0 -or $stagedExit -ne 0) {
+              throw 'Pinned upstream source integrity check failed.'
+            }
+          }
+
+      - name: Upload build and test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools3000-native-ui-test-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
