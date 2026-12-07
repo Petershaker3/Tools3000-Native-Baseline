@@ -101,7 +101,8 @@ jobs:
             $msvcOutput = & cmd.exe /d /s /c "call `"$vcvars`" >nul && where cl && cl /Bv" 2>&1
             $msvcExit = $LASTEXITCODE
             $clPath = $msvcOutput | Where-Object { $_ -match '\\cl\.exe$' } | Select-Object -First 1
-            Add-Item 'MSVC environment initialization' $(if ($msvcExit -eq 0 -and $clPath) { 'SUCCESS — vcvars64.bat initialized and cl.exe executed' } else { "FAILED OR INCOMPLETE — exit $msvcExit; $($msvcOutput | Select-Object -Last 3 -join ' ; ')" })
+            $msvcTail = (($msvcOutput | Select-Object -Last 3) -join ' ; ')
+            Add-Item 'MSVC environment initialization' $(if ($msvcExit -eq 0 -and $clPath) { 'SUCCESS — vcvars64.bat initialized and cl.exe executed' } else { "FAILED OR INCOMPLETE — exit $msvcExit; $msvcTail" })
             Add-Item 'cl.exe after vcvars64 initialization' $(if ($clPath) { $clPath } else { 'NOT FOUND after initialization' })
           } else {
             Add-Item 'MSVC environment initialization' 'NOT RUN — vcvars64.bat unavailable'
