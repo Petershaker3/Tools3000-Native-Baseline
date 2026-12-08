@@ -47,8 +47,10 @@ jobs:
           if (($changed -join "`n") -ne ($expected -join "`n")) {
             throw "Unexpected patched file set: $($changed -join ', ')"
           }
+          $evidence = Join-Path $env:GITHUB_WORKSPACE 'evidence'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
           "Applied isolated patch to: $($changed -join ', ')" |
-            Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\compatibility-patch.txt') -Encoding utf8
+            Set-Content -Path (Join-Path $evidence 'compatibility-patch.txt') -Encoding utf8
 
       - name: Validate Windows toolchain and locate vcpkg
         shell: pwsh
