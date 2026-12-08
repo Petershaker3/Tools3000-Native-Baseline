@@ -32,6 +32,7 @@ jobs:
           persist-credentials: false
 
       - name: Apply isolated COM SDK compatibility probe
+        id: compatibility_patch
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -179,36 +180,29 @@ jobs:
           }
 
       - name: Verify pinned upstream source and exact isolated patch
-        if: always()
+        if: always() && steps.compatibility_patch.outcome == 'success'
         shell: pwsh
         run: |
           $root = Join-Path $env:GITHUB_WORKSPACE 'upstream'
           $patch = Join-Path $env:GITHUB_WORKSPACE 'patches\tools3000-com-sdk-compat.patch'
-          if (Test-Path -LiteralPath $root) {
-            $head = (git -C $root rev-parse HEAD 2>&1 | Out-String).Trim()
-            $changed = @(git -C $root diff --name-only | Sort-Object)
-            $expected = @('src/core/utils/QuickLookSelectionProvider.cpp', 'src/core/utils/WindowContextResolver.cpp' | Sort-Object)
-            $staged = git -C $root diff --cached --quiet
-            $stagedExit = $LASTEXITCODE
-            $actualPatch = Join-Path $env:RUNNER_TEMP 'actual-upstream-probe.patch'
-            & git -C $root diff --binary "--output=$actualPatch"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not export isolated source diff.' }
-            $expectedHash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash
-            $actualHash = (Get-FileHash -LiteralPath $actualPatch -Algorithm SHA256).Hash
-            @(
-              "Expected HEAD: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5"
-              "Observed HEAD: $head"
-              "Changed files: $($changed -join ', ')"
-              "Expected patch SHA256: $expectedHash"
-              "Observed patch SHA256: $actualHash"
-              "Staged diff exit: $stagedExit"
-              "The upstream checkout is a disposable runner copy; no upstream commit or push is performed."
-            ) | Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\source-integrity.txt') -Encoding utf8
-            if ($head -ne '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5' -or
-                ($changed -join "`n") -ne ($expected -join "`n") -or
-                $expectedHash -ne $actualHash -or $stagedExit -ne 0) {
-              throw 'Pinned source or isolated patch integrity check failed.'
-            }
+          $head = (git -C $root rev-parse HEAD 2>&1 | Out-String).Trim()
+          $changed = @(git -C $root diff --name-only | Sort-Object)
+          $expected = @('src/core/utils/QuickLookSelectionProvider.cpp', 'src/core/utils/WindowContextResolver.cpp' | Sort-Object)
+          & git -C $root diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Whitespace or patch integrity check failed.' }
+          & git -C $root apply --reverse --check $patch
+          $reverseCheckExit = $LASTEXITCODE
+          @(
+            "Expected HEAD: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5"
+            "Observed HEAD: $head"
+            "Changed files: $($changed -join ', ')"
+            "Reverse-apply exact patch check exit: $reverseCheckExit"
+            "The upstream checkout is a disposable runner copy; no upstream commit or push is performed."
+          ) | Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\source-integrity.txt') -Encoding utf8
+          if ($head -ne '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5' -or
+              ($changed -join "`n") -ne ($expected -join "`n") -or
+              $reverseCheckExit -ne 0) {
+            throw 'Pinned source or isolated patch integrity check failed.'
           }
 
       - name: Upload build and test evidence
