@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - .github/workflows/native-targeted-ui-test.yml
+      - patches/tools3000-com-sdk-compat.patch
   workflow_dispatch:
 
 permissions:
@@ -29,6 +30,24 @@ jobs:
           ref: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5
           path: upstream
           persist-credentials: false
+
+      - name: Apply isolated COM SDK compatibility probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'patches\tools3000-com-sdk-compat.patch'
+          if (-not (Test-Path -LiteralPath $patch)) { throw 'Compatibility patch file is missing.' }
+          & git -C upstream apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Compatibility patch does not apply cleanly to the pinned source.' }
+          & git -C upstream apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Compatibility patch application failed.' }
+          $changed = @(git -C upstream diff --name-only | Sort-Object)
+          $expected = @('src/core/utils/QuickLookSelectionProvider.cpp', 'src/core/utils/WindowContextResolver.cpp' | Sort-Object)
+          if (($changed -join "`n") -ne ($expected -join "`n")) {
+            throw "Unexpected patched file set: $($changed -join ', ')"
+          }
+          "Applied isolated patch to: $($changed -join ', ')" |
+            Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\compatibility-patch.txt') -Encoding utf8
 
       - name: Validate Windows toolchain and locate vcpkg
         shell: pwsh
@@ -159,26 +178,36 @@ jobs:
             }
           }
 
-      - name: Verify pinned upstream source remains unchanged
+      - name: Verify pinned upstream source and exact isolated patch
         if: always()
         shell: pwsh
         run: |
           $root = Join-Path $env:GITHUB_WORKSPACE 'upstream'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'patches\tools3000-com-sdk-compat.patch'
           if (Test-Path -LiteralPath $root) {
             $head = (git -C $root rev-parse HEAD 2>&1 | Out-String).Trim()
-            $trackedDiff = git -C $root diff --exit-code 2>&1
-            $trackedExit = $LASTEXITCODE
-            $stagedDiff = git -C $root diff --cached --exit-code 2>&1
+            $changed = @(git -C $root diff --name-only | Sort-Object)
+            $expected = @('src/core/utils/QuickLookSelectionProvider.cpp', 'src/core/utils/WindowContextResolver.cpp' | Sort-Object)
+            $staged = git -C $root diff --cached --quiet
             $stagedExit = $LASTEXITCODE
+            $actualPatch = Join-Path $env:RUNNER_TEMP 'actual-upstream-probe.patch'
+            & git -C $root diff --binary "--output=$actualPatch"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not export isolated source diff.' }
+            $expectedHash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash
+            $actualHash = (Get-FileHash -LiteralPath $actualPatch -Algorithm SHA256).Hash
             @(
               "Expected HEAD: 1a47eed88d8ff0e3a3dc1cc149317f317a8757a5"
               "Observed HEAD: $head"
-              "Tracked working-tree diff exit: $trackedExit"
+              "Changed files: $($changed -join ', ')"
+              "Expected patch SHA256: $expectedHash"
+              "Observed patch SHA256: $actualHash"
               "Staged diff exit: $stagedExit"
-              "Generated dependency/build outputs are isolated under runner temp or ignored SDK folders."
+              "The upstream checkout is a disposable runner copy; no upstream commit or push is performed."
             ) | Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'evidence\source-integrity.txt') -Encoding utf8
-            if ($head -ne '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5' -or $trackedExit -ne 0 -or $stagedExit -ne 0) {
-              throw 'Pinned upstream source integrity check failed.'
+            if ($head -ne '1a47eed88d8ff0e3a3dc1cc149317f317a8757a5' -or
+                ($changed -join "`n") -ne ($expected -join "`n") -or
+                $expectedHash -ne $actualHash -or $stagedExit -ne 0) {
+              throw 'Pinned source or isolated patch integrity check failed.'
             }
           }
 
