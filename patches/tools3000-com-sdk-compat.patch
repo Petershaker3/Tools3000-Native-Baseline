@@ -1,7 +1,7 @@
 diff --git a/src/core/utils/WindowContextResolver.cpp b/src/core/utils/WindowContextResolver.cpp
 --- a/src/core/utils/WindowContextResolver.cpp
 +++ b/src/core/utils/WindowContextResolver.cpp
-@@ -8,11 +8,16 @@
+@@ -8,9 +8,14 @@
  
  #include <windows.h>
 +#include <objbase.h>
@@ -16,7 +16,7 @@ diff --git a/src/core/utils/WindowContextResolver.cpp b/src/core/utils/WindowCon
  #include <shlobj.h>
  #include <shlwapi.h>
  #include <shellapi.h>
-@@ -379,7 +384,10 @@
+@@ -379,5 +384,8 @@
      vShow.vt = VT_I4;
      vShow.lVal = nShow;
  
